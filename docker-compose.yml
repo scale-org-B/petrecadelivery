@@ -1,0 +1,271 @@
+services:
+  # ==========================================
+  # INFRASTRUCTURE (The Continent)
+  # ==========================================
+  postgres:
+    image: postgres:17-alpine
+    container_name: petrecadelivery-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+    ports:
+      - 5432:5432
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-databases.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - petrecadelivery-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: petrecadelivery-pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL:-admin@admin.com}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD:-admin}
+      PGADMIN_CONFIG_SERVER_MODE: 'False'
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: 'False'
+    ports:
+      - 5050:80
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+      - ./pgadmin-servers.json:/pgadmin4/servers.json
+      - ./pgpass:/pgpass
+    networks:
+      - petrecadelivery-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  kafka-init:
+    image: busybox
+    container_name: petrecadelivery-kafka-init
+    command: chown -R 1000:1000 /var/lib/kafka/data
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - petrecadelivery-net
+
+  kafka:
+    image: apache/kafka-native:latest
+    container_name: petrecadelivery-kafka
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:9094,EXTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9094,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: "ci2wmz4XQ3-kG1B9W9m2Zw"
+    ports:
+      - 9092:9092
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - petrecadelivery-net
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: petrecadelivery-kafka-ui
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9094
+    ports:
+      - 8090:8080
+    networks:
+      - petrecadelivery-net
+    depends_on:
+      kafka:
+        condition: service_started
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: petrecadelivery-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # Vital for Linux to bridge to the host machine
+    networks:
+      -  petrecadelivery-net
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: petrecadelivery-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin} # The master password for Grafana
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources
+      - ./grafana/provisioning/dashboards/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml
+      - ./grafana/provisioning/dashboards:/var/lib/grafana/dashboards
+    networks:
+      - petrecadelivery-net
+    depends_on:
+      - prometheus
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:24.0.0
+    container_name: petrecadelivery-keycloak
+    environment:
+      - KEYCLOAK_ADMIN=${KEYCLOAK_ADMIN:-admin}
+      - KEYCLOAK_ADMIN_PASSWORD=${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      - KC_DB=postgres
+      - KC_DB_URL=jdbc:postgresql://postgres:5432/keycloakdb
+      - KC_DB_USERNAME=${POSTGRES_USER:-postgres}
+      - KC_DB_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - KC_HOSTNAME_STRICT=false
+      - KC_HOSTNAME_STRICT_HTTPS=false
+    command: start-dev --import-realm
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import
+    ports:
+      - "8082:8080"
+    networks:
+      - petrecadelivery-net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  keycloak-setup:
+    image: quay.io/keycloak/keycloak:24.0.0
+    container_name: petrecadelivery-keycloak-setup
+    depends_on:
+      - keycloak
+    networks:
+      - petrecadelivery-net
+    environment:
+      - KEYCLOAK_URL=http://keycloak:8080
+    volumes:
+      - ./create-test-user.sh:/tmp/create-test-user.sh
+    entrypoint: ["bash", "/tmp/create-test-user.sh"]
+
+  jaeger:
+    image: jaegertracing/all-in-one:latest
+    container_name: petrecadelivery-jaeger
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686" # The UI Dashboard (where you go to see the traces)
+      - "4317:4317"   # The HTTP Receiver (where Spring Boot sends the traces)
+      - "4318:4318"   # The gRPC Receiver (alternative high-speed protocol)
+    networks:
+      - petrecadelivery-net
+
+  loki:
+    image: grafana/loki:2.9.2
+    container_name: petrecadelivery-loki
+    ports:
+      - "3100:3100"
+    command: -config.file=/etc/loki/local-config.yaml
+    networks:
+      - petrecadelivery-net
+
+  # ==========================================
+  # THE WITCHER SCHOOLS (Microservices)
+  # ==========================================
+  service-registry:
+    build:
+      context: .
+      dockerfile: Microservices/Service-Registry/Dockerfile
+    image: petrecadelivery-registry:latest
+    container_name: petreca-registry
+    ports:
+      - "8761:8761"
+    environment:
+      - JAEGER_HOST=jaeger
+      - LOKI_URL=http://loki:3100/loki/api/v1/push
+    networks:
+      - petrecadelivery-net
+
+  delivery-tracking:
+    build:
+      context: .
+      dockerfile: Microservices/Delivery-Tracking/Dockerfile
+    image: petrecadelivery-delivery-tracking:latest
+    container_name: petreca-delivery-tracking
+    ports:
+      - "8080:8080"
+    environment:
+      - DB_HOST=postgres
+      - KAFKA_HOST=kafka:9094
+      - EUREKA_HOST=service-registry
+      - JAEGER_HOST=jaeger
+      - LOKI_URL=http://loki:3100/loki/api/v1/push
+      - JWT_ISSUER_URI=http://localhost:8082/realms/petreca-realm
+      - JWT_JWK_SET_URI=http://keycloak:8080/realms/petreca-realm/protocol/openid-connect/certs
+    depends_on:
+      - postgres
+      - kafka
+      - service-registry
+    networks:
+      - petrecadelivery-net
+
+  courier-management:
+    build:
+      context: .
+      dockerfile: Microservices/Courier-Management/Dockerfile
+    image: petrecadelivery-courier-management:latest
+    container_name: petreca-courier-management
+    ports:
+      - "8081:8081"
+    environment:
+      - DB_HOST=postgres
+      - KAFKA_HOST=kafka:9094
+      - EUREKA_HOST=service-registry
+      - JAEGER_HOST=jaeger
+      - LOKI_URL=http://loki:3100/loki/api/v1/push
+      - JWT_ISSUER_URI=http://localhost:8082/realms/petreca-realm
+      - JWT_JWK_SET_URI=http://keycloak:8080/realms/petreca-realm/protocol/openid-connect/certs
+    depends_on:
+      - postgres
+      - kafka
+      - service-registry
+    networks:
+      - petrecadelivery-net
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Microservices/Gateway/Dockerfile
+    image: petrecadelivery-gateway:latest
+    container_name: petreca-gateway
+    ports:
+      - "9999:9999"
+    environment:
+      - EUREKA_HOST=service-registry
+      - JAEGER_HOST=jaeger
+      - LOKI_URL=http://loki:3100/loki/api/v1/push
+      - JWT_ISSUER_URI=http://localhost:8082/realms/petreca-realm
+      - JWT_JWK_SET_URI=http://keycloak:8080/realms/petreca-realm/protocol/openid-connect/certs
+    depends_on:
+      - service-registry
+      - keycloak
+    networks:
+      - petrecadelivery-net
+
+volumes:
+  kafka_data:
+  pgadmin_data:
+  postgres_data:
+  prometheus_data:
+networks:
+  petrecadelivery-net:
+    driver: bridge
